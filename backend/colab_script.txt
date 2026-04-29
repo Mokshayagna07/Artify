@@ -1,0 +1,205 @@
+import subprocess
+import sys
+import os
+import getpass
+import asyncio
+import io
+import base64
+import random
+import time
+
+# --- 1. MODERN SYNC INSTALLATION (2026 Compatible) ---
+# Fixing 'HybridCache', 'cached_download', and 'offload_state_dict'.
+MARKER_FILE = "/content/.env_fixed_v6"
+
+def install_deps():
+    print("📦 Installing Dependencies (Modern Sync)...")
+    
+    # 1. Aggressive Uninstall
+    libs_to_remove = ["numpy", "pillow", "transformers", "diffusers", "accelerate", "huggingface-hub", "tokenizers"]
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y"] + libs_to_remove, check=False)
+    
+    # 2. Install Latest Harmony Stack
+    cmd = [
+        sys.executable, "-m", "pip", "install",
+        "numpy<2.0",               # Foundation (Safe)
+        "pillow",                  # Latest
+        "huggingface-hub>=0.23.0", # Latest
+        "accelerate>=0.31.0",      # Latest
+        "transformers>=4.42.0",    # Latest
+        "diffusers>=0.29.0",       # Latest
+        "torch",
+        "pyngrok",
+        "fastapi",
+        "uvicorn",
+        "nest_asyncio"
+    ]
+    subprocess.check_call(cmd)
+    
+    # 3. Create Marker
+    with open(MARKER_FILE, "w") as f:
+        f.write("fixed")
+    
+    # 4. Force Restart
+    print("✅ Environment Updated. RESTARTING RUNTIME...")
+    print("👉 PLEASE WAIT 5 SECONDS AND RUN THIS CELL AGAIN!")
+    time.sleep(2)
+    os.kill(os.getpid(), 9)
+    sys.exit()
+
+if not os.path.exists(MARKER_FILE):
+    install_deps()
+
+# --- 2. SERVER SETUP ---
+print("✅ Environment Ready.")
+
+try:
+    from fastapi import FastAPI, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel
+    import torch
+    from diffusers import StableDiffusionPipeline, UniPCMultistepScheduler
+    from pyngrok import ngrok, conf
+    import nest_asyncio
+    import uvicorn
+except ImportError:
+    if os.path.exists(MARKER_FILE):
+        os.remove(MARKER_FILE)
+    print("❌ Critical Import Failed. Removing lockfile. PLEASE RUN AGAIN.")
+    sys.exit()
+
+try:
+    ngrok.kill()
+except:
+    pass
+
+print("\n--- NGROK SETUP ---")
+try:
+    NGROK_AUTH_TOKEN = getpass.getpass("👉 Paste your Ngrok Authtoken: ")
+except:
+    NGROK_AUTH_TOKEN = input("👉 Paste your Ngrok Authtoken: ")
+
+if not NGROK_AUTH_TOKEN.strip():
+    print("❌ Error: No token provided. Script cannot proceed.")
+    sys.exit()
+
+ngrok.set_auth_token(NGROK_AUTH_TOKEN)
+conf.get_default().region = "us"
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- 3. PIPELINE LOADING ---
+print("\n⏳ Initializing Stable Diffusion...")
+try:
+    if torch.cuda.is_available():
+        device = "cuda"
+        dtype = torch.float16
+        print("✅ GPU Detected (Fast Mode)")
+    else:
+        device = "cpu"
+        dtype = torch.float32
+        print("⚠️ No GPU Detected. Running in CPU Mode (Slow)...")
+
+    # SWITCHED MODEL TO STANDARD V1.5 (Better for General Objects/COCO/CUB)
+    model_id = "runwayml/stable-diffusion-v1-5" 
+    # Old Model: "SG161222/Realistic_Vision_V5.1_noVAE" (Good for faces, bad for generic birds/objects)
+
+    print(f"🔄 Loading Base Model: {model_id}")
+
+    # Load Pipeline
+    txt2img_pipe = StableDiffusionPipeline.from_pretrained(
+        model_id,
+        torch_dtype=dtype,
+        safety_checker=None
+    ).to(device)
+
+    txt2img_pipe.scheduler = UniPCMultistepScheduler.from_config(txt2img_pipe.scheduler.config)
+    
+    # CPU Offload logic
+    if device == "cuda":
+        try:
+            txt2img_pipe.enable_model_cpu_offload()
+            print("🚀 Model Offloading: Enabled")
+        except Exception:
+            pass 
+
+    print("✅ Pipeline Ready.")
+
+except Exception as e:
+    print(f"❌ Error loading model: {e}")
+    txt2img_pipe = None
+
+# --- 4. API ENDPOINTS ---
+
+class GenerateRequest(BaseModel):
+    prompt: str
+    style: str = "Anime"
+    aspectRatio: str = "1:1"
+    negativePrompt: str = ""
+    guidanceScale: float = 7.5
+    numImages: int = 1
+    numInferenceSteps: int = 30
+
+def encode_image_base64(image):
+    buffered = io.BytesIO()
+    image.save(buffered, format="PNG")
+    return base64.b64encode(buffered.getvalue()).decode("utf-8")
+
+@app.get("/")
+def read_root():
+    return {"status": "Artify Backend Ready"}
+
+@app.post("/generate")
+def generate_image(req: GenerateRequest):
+    print(f"🎨 Generating: {req.prompt}")
+    try:
+        if txt2img_pipe is None: raise Exception("Model not loaded")
+
+        style_part = req.style if req.style != "None" else ""
+        if style_part == "None": style_part = ""
+
+        # Simplified Prompt Construction for V1.5
+        full_prompt = f"{req.prompt}, {style_part}" 
+
+        h, w = 512, 512
+        if req.aspectRatio == "3:4": w, h = 384, 512
+        elif req.aspectRatio == "16:9": w, h = 512, 288
+        w, h = (w // 8) * 8, (h // 8) * 8
+        
+        # CPU Optimization
+        steps = req.numInferenceSteps
+        if device == "cpu" and steps > 20: steps = 20
+
+        image = txt2img_pipe(
+            full_prompt,
+            negative_prompt=req.negativePrompt,
+            height=h, width=w,
+            num_inference_steps=steps,
+            guidance_scale=req.guidanceScale
+        ).images[0]
+
+        return {"image_url": f"data:image/png;base64,{encode_image_base64(image)}"}
+    except Exception as e:
+        print(f"Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- 5. START SERVER ---
+try:
+    public_url = ngrok.connect(8000).public_url
+    print(f"\n🚀 PUBLIC URL: {public_url}")
+    print("👉 Use this URL in TextToImage.jsx")
+    
+    nest_asyncio.apply()
+    config = uvicorn.Config(app, port=8000)
+    server = uvicorn.Server(config)
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(server.serve())
+except Exception as e:
+    print(f"Server Error: {e}")

@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+python-dotenv
+requests
+pydantic
+rembg
+pillow
+onnxruntime
+torch --index-url https://download.pytorch.org/whl/cu121
+diffusers[torch]
+transformers
+accelerate
+opencv-python
+numpy

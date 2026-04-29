@@ -1,0 +1,234 @@
+import subprocess
+import sys
+import os
+import getpass
+import asyncio
+import io
+import base64
+import random
+import time
+import cv2
+import numpy as np
+from PIL import Image
+
+# --- 1. MODERN SYNC INSTALLATION (Style Transfer Edition) ---
+MARKER_FILE = "/content/.env_fixed_style_v2"
+
+def install_deps():
+    print("📦 Installing Style Transfer Dependencies...")
+    
+    # 1. Uninstall Conflicts
+    libs_to_remove = ["numpy", "pillow", "transformers", "diffusers", "accelerate", "huggingface-hub", "controlnet-aux", "onnxruntime"]
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y"] + libs_to_remove, check=False)
+    
+    # 2. Install Latest Harmony Stack
+    cmd = [
+        sys.executable, "-m", "pip", "install",
+        "numpy<2.0",               # Safe Base
+        "pillow",                  
+        "huggingface-hub>=0.23.0", 
+        "accelerate>=0.31.0",     
+        "transformers>=4.42.0",    
+        "diffusers>=0.29.0",       
+        "torch",
+        "pyngrok",
+        "fastapi",
+        "uvicorn",
+        "nest_asyncio",
+        "rembg",                   
+        "onnxruntime-gpu",         # CRITICAL for Rembg
+        "opencv-python-headless"   
+    ]
+    subprocess.check_call(cmd)
+    
+    # 3. Create Marker
+    with open(MARKER_FILE, "w") as f:
+        f.write("fixed")
+    
+    # 4. Force Restart
+    print("✅ Environment Updated. RESTARTING RUNTIME...")
+    print("👉 PLEASE WAIT 5 SECONDS AND RUN THIS CELL AGAIN!")
+    time.sleep(2)
+    os.kill(os.getpid(), 9)
+    sys.exit()
+
+if not os.path.exists(MARKER_FILE):
+    install_deps()
+
+# --- 2. IMPORTS & SERVER SETUP ---
+print("✅ Environment Ready.")
+
+try:
+    from fastapi import FastAPI, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel
+    import torch
+    from diffusers import StableDiffusionControlNetPipeline, ControlNetModel, UniPCMultistepScheduler
+    from pyngrok import ngrok, conf
+    import nest_asyncio
+    import uvicorn
+    from rembg import remove as remove_bg
+except ImportError:
+    if os.path.exists(MARKER_FILE):
+        os.remove(MARKER_FILE)
+    print("❌ Critical Import Failed. Removing lockfile. PLEASE RUN AGAIN.")
+    sys.exit()
+
+try:
+    ngrok.kill()
+except:
+    pass
+
+print("\n--- NGROK SETUP ---")
+try:
+    NGROK_AUTH_TOKEN = getpass.getpass("👉 Paste your Ngrok Authtoken: ")
+except:
+    NGROK_AUTH_TOKEN = input("👉 Paste your Ngrok Authtoken: ")
+
+if not NGROK_AUTH_TOKEN.strip():
+    print("❌ Error: No token provided. Script cannot proceed.")
+    sys.exit()
+
+ngrok.set_auth_token(NGROK_AUTH_TOKEN)
+conf.get_default().region = "us"
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- 3. MODEL LOADING (ControlNet + SD1.5) ---
+print("\n⏳ Initializing Style Transfer Engine...")
+try:
+    if torch.cuda.is_available():
+        device = "cuda"
+        dtype = torch.float16
+        print("✅ GPU Detected (Fast Mode)")
+    else:
+        device = "cpu"
+        dtype = torch.float32
+        print("⚠️ No GPU Detected. Running in Slow Mode...")
+
+    # 1. Load ControlNet (Canny) - Best for preserving structure
+    controlnet = ControlNetModel.from_pretrained(
+        "lllyasviel/sd-controlnet-canny",
+        torch_dtype=dtype
+    )
+
+    # 2. Load Base Model (SD 1.5)
+    model_id = "runwayml/stable-diffusion-v1-5"
+    
+    pipe = StableDiffusionControlNetPipeline.from_pretrained(
+        model_id,
+        controlnet=controlnet,
+        torch_dtype=dtype,
+        safety_checker=None
+    ).to(device)
+
+    pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config)
+    
+    if device == "cuda":
+        pipe.enable_model_cpu_offload()
+
+    print("✅ Style Transfer Pipeline Ready.")
+
+except Exception as e:
+    print(f"❌ Error loading models: {e}")
+    pipe = None
+
+# --- 4. UTILITIES ---
+def decode_base64_image(base64_string):
+    image_data = base64.b64decode(base64_string)
+    return Image.open(io.BytesIO(image_data)).convert("RGB")
+
+def encode_image_base64(image):
+    buffered = io.BytesIO()
+    image.save(buffered, format="PNG")
+    return base64.b64encode(buffered.getvalue()).decode("utf-8")
+
+def get_canny_edges(image):
+    image = np.array(image)
+    image = cv2.Canny(image, 100, 200)
+    image = image[:, :, None]
+    image = np.concatenate([image, image, image], axis=2)
+    return Image.fromarray(image)
+
+# --- 5. ENDPOINTS ---
+
+class StyleRequest(BaseModel):
+    image: str       
+    style: str       
+    prompt: str = "" 
+    strength: float = 0.5 
+
+@app.get("/")
+def read_root():
+    return {"status": "Artify Style Engine Ready"}
+
+@app.post("/style-transfer")
+def style_transfer(req: StyleRequest):
+    print(f"🎨 Processing Style: {req.style}")
+    try:
+        input_image = decode_base64_image(req.image)
+
+        # A. Background Removal
+        if req.style.lower() in ["remove background", "remove bg", "transparent"]:
+            print("✂️ Removing Background...")
+            output_image = remove_bg(input_image)
+            return {"image_url": f"data:image/png;base64,{encode_image_base64(output_image)}"}
+
+        # B. Style Transfer (ControlNet)
+        if pipe is None: raise Exception("Model not loaded")
+
+        styles_map = {
+            "oil painting": "oil painting style, thick brushstrokes, textures, vincent van gogh style, masterpiece",
+            "sketch": "pencil sketch, charcoal drawing, rough lines, black and white, artistic sketch",
+            "anime": "anime style, studio ghibli, vibrant colors, cel shading, high quality",
+            "neon": "neon style, cyberpunk, glowing lights, synthwave, dark background",
+            "watercolor": "watercolor painting, splashing colors, soft edges, artistic",
+            "3d render": "3d render, blender, octane render, high poly, detailed"
+        }
+
+        base_prompt = styles_map.get(req.style.lower(), req.style) 
+        full_prompt = f"{base_prompt}, {req.prompt}, best quality"
+        
+        # Resize for speed/memory
+        w, h = input_image.size
+        if max(w, h) > 1024:
+            ratio = 1024 / max(w, h)
+            input_image = input_image.resize((int(w * ratio), int(h * ratio)))
+
+        canny_image = get_canny_edges(input_image)
+        
+        output_image = pipe(
+            full_prompt,
+            image=canny_image,
+            num_inference_steps=25,
+            guidance_scale=8.0,             
+            controlnet_conditioning_scale=1.0, 
+            negative_prompt="longbody, lowres, bad anatomy, bad hands, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality"
+        ).images[0]
+
+        return {"image_url": f"data:image/png;base64,{encode_image_base64(output_image)}"}
+
+    except Exception as e:
+        print(f"Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- 6. START SERVER ---
+try:
+    public_url = ngrok.connect(8000).public_url
+    print(f"\n🚀 PUBLIC URL: {public_url}")
+    print("👉 Use this URL in ImagePlusStyle.jsx")
+    
+    nest_asyncio.apply()
+    config = uvicorn.Config(app, port=8000)
+    server = uvicorn.Server(config)
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(server.serve())
+except Exception as e:
+    print(f"Server Error: {e}")
